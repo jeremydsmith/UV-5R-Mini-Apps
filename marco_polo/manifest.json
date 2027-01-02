@@ -1,13 +1,13 @@
 {
   "name": "MARCO POLO",
   "title": "Marco Polo",
-  "version": "0.4",
+  "version": "0.5",
   "author": "@jeremydsmith",
   "category": "Tools",
   "description": "A two-way signal test between two radios with this app open. MENU sends one MARCO, the other radio answers POLO by itself, and both directions are shown in dBm, S-units and dB over noise. Keys 1 and 2 make five calls each for antenna A and antenna B, and the results page compares them. Simplex only.",
-  "news": "The A/B result now stands above the key hints.",
+  "news": "A first phone page: RUN TEST makes five calls from the phone.",
   "needs": "BK4819_SetFrequency",
-  "system": "1.0.24",
+  "system": "1.0.26",
   "warning": "Experimental. While it is open it answers other radios with this app by itself: it transmits.",
   "source": "marco_polo.c",
   "picture": "marco_polo.png"

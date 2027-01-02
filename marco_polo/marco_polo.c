@@ -9,6 +9,8 @@
  * 1 and 2 make five calls each for antenna A and antenna B, and 3 shows the averages side by side. They are kept in the
  * flash, so the radio can be switched off to change the antenna.
  *
+ * A page on the phone (web/) can ask for five calls too. They are counted on their own and never touch A and B.
+ *
  * - A MARCO is sent once and never repeated, so a miss is counted as a miss.
  * - Only a MARCO is ever answered, never a POLO: two radios can't answer each other for ever.
  * - The radio's name (MENU, SYSTEM, RADIO NAME) is in every packet, in clear. Any name will do; both may have the same.
@@ -18,14 +20,15 @@
  * Open-UV5R-Mini (https://github.com/MegaTheLEGEND/UV-5R-Mini-Apps, MIT with the Commons Clause: credit the project,
  * link to it, don't sell it). TEXT's packets and these ignore each other. */
 #include "app/userapp.h"
+#include "app/monitor.h"
 #include "driver/bk4819.h"
 #include "app/appdata.h"
 #include "module/feature.h"
 #include "store/calib.h"
 #include "store/name.h"
 
-#define APP_VERSION "0.4"
-#define APP_SYSTEM  "1.0.24"
+#define APP_VERSION "0.5"
+#define APP_SYSTEM  "1.0.26"
 #define APP_NEEDS   "BK4819_SetFrequency"
 #define APP_WARN    "Experimental. While it is open it answers other radios with this app by itself: it transmits."
 
@@ -188,13 +191,25 @@ typedef struct {
 } Side_t;
 
 static Side_t      s_ab[2];
-static uint8_t     s_run;                /* 0, or 1: A, 2: B */
-static uint8_t     s_for;                /* whose call is under way */
+static uint8_t     s_run;                /* 0, or 1: A, 2: B, RUN_PAGE: the phone's */
+static uint8_t     s_for;                /* whose call is under way, as s_run */
 static uint8_t     s_left, s_busy_n, s_save_n;
 static bool        s_dirty, s_results, s_full;
 static uint16_t    s_gap_ms, s_save_ms;
 static const char *s_done;               /* what "SAVED" is put after; 0: nothing is said */
 static char        s_done_buf[12];
+
+/* The phone page's run. The radio keeps the last one, so a page that lost the link can ask for what it missed. */
+#define RUN_PAGE 3u
+typedef enum { C_NONE, C_SENT, C_BACK, C_MISSED, C_VOID } CallState_t;   /* C_VOID: talked over, neither back nor missed */
+typedef struct { uint8_t state, they, they_noise, we, we_noise; } PageCall_t;   /* levels: -dBm */
+
+static uint16_t    s_pg_id;              /* the run's number, made by the page; 0: none yet */
+static uint8_t     s_pg_n;               /* calls made */
+static bool        s_pg_want, s_pg_stop; /* asked for, not done yet: the page's line is only noted, tick() acts on it */
+static const char *s_pg_end;             /* why it is over; 0: it is not */
+static PageCall_t  s_pg[RUN_CALLS];
+static char        s_pg_name[CALL_MAX + 1u];   /* who answered */
 
 static void say(const char *what, uint16_t color)
 {
@@ -507,6 +522,107 @@ static void background(void)
 		s_noise_n++;
 }
 
+/* ------------------------------------------------------------------ the phone page (web/main.js)
+ * From the page: "run ID", "stop", "state". Each is answered at once (never "@ok": that is the link's own last line).
+ * To the page, as answers to "state" and as they happen:
+ *   R ID FREQ CALLS END            END: RUNNING, DONE, STOPPED, or why it ended; FREQ in 10 Hz
+ *   C ID N STATE THEY NOISE WE NOISE NAME    levels as -dBm, noise 255: not known; STATE as CallState_t */
+static char *put_num(char *o, unsigned v)
+{
+	*o++ = ' ';
+	return PutInt(o, (int)v);
+}
+
+static void pg_line(char *b, unsigned n) /* n: 0 the run, else a call */
+{
+	char *o;
+
+	if (!n) {
+		o = put_num(Put(b, "R"), s_pg_id);
+		o = put_num(o, gVfo.freq);
+		o = put_num(o, s_pg_n);
+		*o++ = ' ';
+		Put(o, s_pg_end ? s_pg_end : s_pg_id ? "RUNNING" : "NONE");
+		return;
+	}
+	const PageCall_t *c = &s_pg[n - 1u];
+
+	o = put_num(Put(b, "C"), s_pg_id);
+	o = put_num(o, n);
+	o = put_num(o, c->state);
+	o = put_num(o, c->they);
+	o = put_num(o, c->they_noise);
+	o = put_num(o, c->we);
+	o = put_num(o, c->we_noise);
+	*o++ = ' ';
+	Put(o, s_pg_name);
+}
+
+static void pg_event(unsigned n)
+{
+	char b[80];
+
+	pg_line(b, n);
+	MON_Event("msg", b);
+}
+
+static void pg_call(CallState_t state)   /* the call under way, or the one just sent */
+{
+	if (!s_pg_n)
+		return;
+	s_pg[s_pg_n - 1u].state = (uint8_t)state;
+	pg_event(s_pg_n);
+}
+
+static void pg_over(const char *why)
+{
+	s_pg_end = why;
+	pg_event(0);
+}
+
+static bool from_page(const char *a)
+{
+	char b[80];
+	unsigned id = 0;
+
+	if (same(a, "state")) {
+		b[0] = '@';
+		for (unsigned n = 0; n <= s_pg_n; n++) {
+			pg_line(b + 1, n);
+			MON_Line(b);
+		}
+		return true;
+	}
+	if (same(a, "stop")) {
+		s_pg_stop = true;
+		MON_Line("@taken");
+		return true;
+	}
+	if (a[0] != 'r' || a[1] != 'u' || a[2] != 'n' || a[3] != ' ')
+		return false;
+	for (a += 4; *a >= '0' && *a <= '9' && id < 10000u; a++)
+		id = id * 10u + (unsigned)(*a - '0');
+	if (*a || !id || id > 9999u)
+		return false;
+	if (id == s_pg_id) {                 /* asked twice: its answer was lost. Never five calls more */
+		MON_Line("@taken");
+		return true;
+	}
+	if (s_run || s_waiting || s_owe || s_pg_want) {
+		MON_Line("@busy");
+		return true;
+	}
+	s_pg_id = (uint16_t)id;
+	s_pg_n = 0;
+	s_pg_end = 0;
+	s_pg_name[0] = 0;
+	memset(s_pg, 0, sizeof s_pg);
+	s_pg_stop = false;
+	s_pg_want = true;
+	MON_Line("@taken");
+	return true;
+}
+
 /* ------------------------------------------------------------------ the screen */
 static void draw_reading(int row, const char *what, const Reading_t *r)
 {
@@ -641,7 +757,7 @@ static void draw(bool full)
 	PutInt(Put(o, " OF "), s_sent);
 	Print(8, b, COLOR_TEXT);
 	if (s_run) {
-		o = PutInt(Put(b, s_run == 1u ? "RUN A " : "RUN B "), (int)(RUN_CALLS - s_left));
+		o = PutInt(Put(b, s_run == 1u ? "RUN A " : s_run == 2u ? "RUN B " : "TEST "), (int)(RUN_CALLS - s_left));
 		Put(PutInt(Put(o, " OF "), (int)RUN_CALLS), " KEY=STOP");
 		Print(9, b, COLOR_INFO);
 	} else
@@ -700,7 +816,10 @@ static Call_t call(void)
 	s_waiting = true;
 	s_wait_ms = WAIT_MS;
 	s_for = s_run;
-	if (s_for) {
+	if (s_for == RUN_PAGE) {
+		s_pg_n++;
+		pg_call(C_SENT);
+	} else if (s_for) {
 		s_ab[s_for - 1u].sent++;
 		s_dirty = true;
 	}
@@ -715,7 +834,9 @@ static void call_void(void)
 		return;
 	s_waiting = false;
 	s_sent--;
-	if (s_for)
+	if (s_for == RUN_PAGE)
+		pg_call(C_VOID);
+	else if (s_for)
 		s_ab[s_for - 1u].sent--;
 }
 
@@ -792,8 +913,32 @@ static void run_start(uint8_t side)
 	s_save_n = 0;                        /* one that is not done yet goes with this run's */
 }
 
+static void pg_start(void)               /* from tick(): a run the page asked for */
+{
+	if (!s_pg_want || s_waiting || s_owe || s_run)
+		return;
+	s_pg_want = false;
+	if (s_pg_stop) {
+		s_pg_stop = false;
+		pg_over("STOPPED");
+		return;
+	}
+	page(false);
+	s_run = RUN_PAGE;
+	s_left = RUN_CALLS;
+	s_gap_ms = 0;
+	s_busy_n = 0;
+}
+
 static void run_end(bool shown)          /* shown: the status line has the reason */
 {
+	if (s_run == RUN_PAGE) {
+		if (!shown)
+			say(s_busy_n == 255u ? "TEST STOPPED" : "TEST DONE", COLOR_RX);
+		s_run = 0;
+		pg_over(shown ? s_say : s_busy_n == 255u ? "STOPPED" : "DONE");
+		return;
+	}
 	if (!shown) {
 		Put(Put(s_done_buf, s_run == 1u ? "A" : "B"), s_busy_n == 255u ? " STOP: " : " DONE: ");
 		say_call(s_done_buf, "SAVING", COLOR_INFO);
@@ -815,6 +960,7 @@ static void run_stop(void)               /* the call under way still gets its an
 
 static void run_step(void)
 {
+	pg_start();
 	if (!s_run)
 		return;
 	if (!s_left) {
@@ -854,7 +1000,16 @@ static void got(const Pkt_t *k, uint8_t level)
 		s_they.noise = k->noise;
 		s_we.level = level;
 		s_we.noise = noise_now();
-		if (s_for) {
+		if (s_for == RUN_PAGE && s_pg_n) {
+			PageCall_t *c = &s_pg[s_pg_n - 1u];
+
+			c->they = k->level;
+			c->they_noise = k->noise;
+			c->we = level;
+			c->we_noise = s_we.noise;
+			Put(s_pg_name, k->from);
+			pg_call(C_BACK);
+		} else if (s_for) {
 			Side_t *a = &s_ab[s_for - 1u];
 
 			a->back++;
@@ -901,6 +1056,12 @@ static void run(void)
 {
 	Pkt_t k;
 
+	if (s_pg_stop && s_run == RUN_PAGE) {
+		s_pg_stop = false;
+		if (s_busy_n != 255u)
+			run_stop();
+	} else if (s_pg_stop && !s_pg_want)
+		s_pg_stop = false;               /* nothing of the page's to stop */
 	if (RADIO_State() == RADIO_TX) {     /* PTT: voice */
 		call_void();
 		if (s_run)
@@ -931,6 +1092,8 @@ static void run(void)
 		s_wait_ms = (uint16_t)(s_wait_ms - APP_TICK_MS);
 	else {
 		s_waiting = false;
+		if (s_for == RUN_PAGE)
+			pg_call(C_MISSED);
 		say("NO ANSWER", COLOR_WARN);
 		RADIO_Beep(500, 250);
 	}
@@ -960,6 +1123,7 @@ static void enter(void)
 	s_tuned = 0;
 	rx_arm();
 	s_run = 0;
+	gMonApp = from_page;
 	s_results = false;
 	ab_load();
 	ready();
@@ -970,6 +1134,10 @@ static void enter(void)
 static void leave(void)
 {
 	call_void();
+	if (s_run == RUN_PAGE || s_pg_want)
+		pg_over("APP CLOSED");
+	s_pg_want = s_pg_stop = false;
+	gMonApp = 0;
 	s_owe = false;
 	s_run = s_save_n = 0;
 	if (s_dirty)
